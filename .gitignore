@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+*.db
+*.wav
+*.webm
+__pycache__/
+*.pyc
+.venv/
+models/
+Artifacts/
+*.deb
+*.deb

@@ -1,0 +1,11 @@
+{
+  "name": "Skyline Calisthenics",
+  "hours": "Monday to Saturday, 7 AM to 8 PM",
+  "address": "123 Main Street, Your City",
+  "services": ["Free trial class", "Monthly membership", "Personal training"],
+  "pricing": "Trial class free, membership $99/month",
+  "faqs": {
+    "parking": "Free street parking behind the building",
+    "cancellation": "Cancel anytime with 24 hours notice"
+  }
+}
