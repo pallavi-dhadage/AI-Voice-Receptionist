@@ -69,6 +69,9 @@ def client(tmp_path, monkeypatch):
              "whisper_loaded": True,
              "piper_voices_loaded": True,
              "piper_voices": ["en"],
+             "streaming_tts_available": False,
+             "streaming_stt_enabled": False,
+             "barge_in_enabled": False,
          }):
         from importlib import reload
         reload(app_module)
@@ -93,6 +96,13 @@ class TestHealth:
         body = client.get("/health").json()
         assert isinstance(body["whisper_loaded"], bool)
         assert isinstance(body["db_ok"], bool)
+
+    def test_health_new_fields(self, client):
+        """Goals 3–5: health must expose streaming/barge-in flags."""
+        body = client.get("/health").json()
+        assert "streaming_tts_available" in body
+        assert "streaming_stt_enabled" in body
+        assert "barge_in_enabled" in body
 
 
 # ---------------------------------------------------------------------------

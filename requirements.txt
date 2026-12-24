@@ -30,6 +30,11 @@ pydantic==2.14.4
 python-dotenv==1.2.4
 loguru==0.7.3
 
-# Pipecat + Plivo (telephony skeleton — not required for browser UI)
+# Streaming TTS (Goal 3)
+# Requires: sudo apt install espeak-ng  (one-time, needed to phonemize text)
+# Falls back gracefully to blocking Piper TTS if espeak-ng is not on PATH.
+streaming-vits==0.4.2
+
+# Pipecat + Plivo (telephony skeleton + Silero VAD for barge-in)
 pipecat-ai==1.19.0
 plivo-voice-agent==0.2.2

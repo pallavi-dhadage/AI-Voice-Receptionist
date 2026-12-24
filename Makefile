@@ -22,6 +22,10 @@ setup:
 	@echo "✅  Setup complete."
 	@echo "    Copy .env.example → .env and add your GROQ_API_KEY."
 	@echo "    Then run: make download-models && make run"
+	@echo ""
+	@echo "    To enable streaming TTS (optional):"
+	@echo "      sudo apt install espeak-ng"
+	@echo "    Then set STREAMING_STT=0 or BARGE_IN=1 in .env."
 
 ## Download Piper voice models (~120 MB total)
 download-models:

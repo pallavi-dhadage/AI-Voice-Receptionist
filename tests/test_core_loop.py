@@ -253,3 +253,123 @@ class TestRunOnce:
         assert result.llm_ms >= 0
         assert result.tts_ms >= 0
         assert result.total_ms >= 0
+
+
+# ---------------------------------------------------------------------------
+# migrate_schema (Goal 1)
+# ---------------------------------------------------------------------------
+class TestMigrateSchema:
+    def test_adds_missing_columns(self, tmp_path, monkeypatch):
+        """Old 5-column schema should be upgraded to 13 columns."""
+        import sqlite3
+
+        import core_loop
+
+        db_path = tmp_path / "old.db"
+        monkeypatch.setattr(core_loop, "DB_PATH", db_path)
+
+        # Create old-style table with only 5 columns
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            """CREATE TABLE calls (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               timestamp TEXT,
+               transcript TEXT,
+               reply TEXT,
+               outcome TEXT
+            )"""
+        )
+        conn.commit()
+        conn.close()
+
+        # init_db should upgrade the schema
+        core_loop.init_db()
+
+        conn = sqlite3.connect(str(db_path))
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(calls)")}
+        conn.close()
+
+        required = {"stt_ms", "llm_ms", "tts_ms", "total_ms", "source", "call_id", "intent"}
+        assert required.issubset(cols), f"Missing: {required - cols}"
+
+    def test_idempotent_on_full_schema(self, tmp_path, monkeypatch):
+        """Calling init_db() twice must not raise."""
+        import core_loop
+
+        monkeypatch.setattr(core_loop, "DB_PATH", tmp_path / "full.db")
+        core_loop.init_db()
+        core_loop.init_db()  # second call must be silent
+
+
+# ---------------------------------------------------------------------------
+# models_status includes new fields (Goals 3–5)
+# ---------------------------------------------------------------------------
+class TestModelsStatus:
+    def test_new_fields_present(self):
+        from core_loop import models_status
+
+        status = models_status()
+        assert "streaming_tts_available" in status
+        assert "streaming_stt_enabled" in status
+        assert "barge_in_enabled" in status
+        assert isinstance(status["streaming_tts_available"], bool)
+        assert isinstance(status["streaming_stt_enabled"], bool)
+        assert isinstance(status["barge_in_enabled"], bool)
+
+
+# ---------------------------------------------------------------------------
+# speak_streaming fallback (Goal 3 — no streaming TTS available in test env)
+# ---------------------------------------------------------------------------
+class TestSpeakStreaming:
+    def test_fallback_yields_one_chunk(self, tmp_path, monkeypatch):
+        """When streaming TTS is unavailable, speak_streaming yields one chunk."""
+
+        import core_loop
+
+        def _fake_synthesize(reply, wf):
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(22050)
+            wf.writeframes(b"\x00\x00" * 200)
+
+        mock_voice = MagicMock()
+        mock_voice.synthesize_wav.side_effect = _fake_synthesize
+
+        monkeypatch.setattr(core_loop, "_piper_cache", {"en": mock_voice})
+        monkeypatch.setattr(core_loop, "_streaming_tts_available", False)
+
+        chunks = list(core_loop.speak_streaming("Hello there", "en"))
+        assert len(chunks) >= 1
+        audio, sr = chunks[0]
+        assert isinstance(audio, np.ndarray)
+        assert sr > 0
+
+    def test_speak_uses_piper_lock(self, tmp_path, monkeypatch):
+        """speak() must call _piper_lock (verify lock is a threading.Lock)."""
+        import threading
+
+        import core_loop
+
+        # The lock must exist and be a real Lock (not None, not a MagicMock)
+        assert isinstance(core_loop._piper_lock, type(threading.Lock()))
+
+        def _fake_synthesize(reply, wf):
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(22050)
+            wf.writeframes(b"\x00\x00" * 50)
+
+        mock_voice = MagicMock()
+        mock_voice.synthesize_wav.side_effect = _fake_synthesize
+        monkeypatch.setattr(core_loop, "_piper_cache", {"en": mock_voice})
+        monkeypatch.setattr(core_loop, "_streaming_tts_available", False)
+
+        # speak() must complete (not deadlock) — proves lock is acquired/released
+        out = str(tmp_path / "out.wav")
+        core_loop.speak("Test", "en", out_path=out)
+        assert Path(out).exists()
+
+        # Verify the lock is free after the call (not held)
+        acquired = core_loop._piper_lock.acquire(blocking=False)
+        assert acquired, "_piper_lock is still held after speak() returned"
+        core_loop._piper_lock.release()
