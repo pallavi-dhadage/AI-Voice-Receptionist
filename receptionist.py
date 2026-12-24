@@ -10,7 +10,6 @@ from pipecat.services.groq.llm import GroqLLMService
 from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.piper.tts import PiperTTSService
 from pipecat.services.whisper.stt import WhisperSTTService
-
 from plivo_agent import Agent
 
 with open("business.json") as f:
