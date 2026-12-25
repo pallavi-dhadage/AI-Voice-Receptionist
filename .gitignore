@@ -1,4 +1,5 @@
 .env
+.envy
 .env.*
 !.env.example
 *.db
@@ -10,4 +11,5 @@ __pycache__/
 models/
 Artifacts/
 *.deb
-*.deb
+tenants/*.json
+!tenants/example.json

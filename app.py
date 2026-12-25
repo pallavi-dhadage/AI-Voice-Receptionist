@@ -13,10 +13,11 @@ Environment
 
 Endpoints
 ---------
-GET  /              browser hold-to-record UI
-POST /process       batch upload → JSON (always works; no feature flags needed)
-GET  /health        model/DB status (non-blocking)
-WS   /ws/stream     streaming STT + TTS + optional barge-in (feature-flagged)
+GET  /                      browser hold-to-record UI
+POST /process?tenant=<id>   batch upload → JSON (tenant optional)
+GET  /health                model/DB/tenant status (non-blocking)
+GET  /tenants               list loaded tenant IDs
+WS   /ws/stream?tenant=<id> streaming STT+TTS+barge-in (feature-flagged)
 """
 
 from __future__ import annotations
@@ -67,6 +68,14 @@ from core_loop import (
     speak_streaming,
     transcribe,
 )
+from core_loop import DB_PATH as _DB_PATH
+from tenant import (
+    TenantLimitExceeded,
+    TenantNotFound,
+    get_tenant,
+    list_tenants,
+    purge_old_rows,
+)
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -102,6 +111,10 @@ if BARGE_IN:
 async def lifespan(app_instance: FastAPI):
     init_db()
     logger.info("DB initialised (WAL mode, busy_timeout=5000ms).")
+    # Purge old rows for each tenant (retention policy)
+    deleted = purge_old_rows(_DB_PATH)
+    if deleted:
+        logger.info(f"Startup retention sweep: purged {deleted} old call rows.")
     yield
 
 
@@ -331,22 +344,7 @@ def index() -> HTMLResponse:
 
 @app.get("/health")
 def health() -> JSONResponse:
-    """Return model/DB status (non-blocking — does NOT call Groq).
-
-    Response schema::
-
-        {
-          "status": "ok",
-          "whisper_loaded": bool,
-          "piper_voices_loaded": bool,
-          "piper_voices": ["en", ...],
-          "streaming_tts_available": bool,
-          "streaming_stt_enabled": bool,
-          "barge_in_enabled": bool,
-          "db_ok": bool,
-          "groq_key_present": bool
-        }
-    """
+    """Return model/DB/tenant status (non-blocking — does NOT call Groq)."""
     ms = models_status()
     return JSONResponse(
         {
@@ -359,16 +357,32 @@ def health() -> JSONResponse:
             "barge_in_enabled": ms["barge_in_enabled"],
             "db_ok": db_ok(),
             "groq_key_present": bool(os.environ.get("GROQ_API_KEY", "")),
+            "tenants_loaded": list_tenants(),
         }
     )
 
 
+@app.get("/tenants")
+def tenants_list() -> JSONResponse:
+    """Return a list of tenant IDs found in the tenants/ directory."""
+    return JSONResponse({"tenants": list_tenants()})
+
+
 @app.post("/process")
-async def process(request: Request, file: UploadFile = File(...)) -> JSONResponse:  # noqa: B008
+async def process(
+    request: Request,
+    file: UploadFile = File(...),  # noqa: B008
+    tenant: str | None = None,
+) -> JSONResponse:
     """Accept a browser audio upload, run the core loop, return JSON.
 
-    This is the **batch** endpoint and is always enabled regardless of
-    ``STREAMING_STT`` or ``BARGE_IN`` flags.
+    Parameters
+    ----------
+    file:
+        Audio file (WebM, WAV, etc.) as ``multipart/form-data``.
+    tenant:
+        Optional tenant ID (query param: ``/process?tenant=skyline``).
+        When omitted, uses the legacy single-tenant ``business.json`` path.
 
     Returns
     -------
@@ -379,6 +393,7 @@ async def process(request: Request, file: UploadFile = File(...)) -> JSONRespons
           "reply":  "...",
           "language": "en"|"hi"|"mr",
           "audio_b64": "<base64 WAV>",
+          "tenant_id": "skyline"|null,
           "timings": {"stt_ms":…, "llm_ms":…, "tts_ms":…, "total_ms":…},
           "error": null
         }
@@ -390,25 +405,32 @@ async def process(request: Request, file: UploadFile = File(...)) -> JSONRespons
     tmp_out: str | None = None
 
     try:
+        # Resolve tenant (None → single-tenant legacy path)
+        try:
+            tenant_cfg = get_tenant(tenant)
+        except TenantNotFound as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
+
         # Validate Content-Type
         content_type = file.content_type or ""
         if content_type and not any(
             content_type.startswith(p) for p in ALLOWED_MIME_PREFIXES
         ):
             return JSONResponse(
-                {"error": f"Unsupported file type: {content_type}"},
+                {"ok": False, "error": f"Unsupported file type: {content_type}"},
                 status_code=415,
             )
 
         raw = await file.read()
         if len(raw) == 0:
-            return JSONResponse({"error": "Empty upload"}, status_code=400)
+            return JSONResponse({"ok": False, "error": "Empty upload"}, status_code=400)
         if len(raw) > MAX_UPLOAD_BYTES:
             return JSONResponse(
                 {
+                    "ok": False,
                     "error": (
                         f"Upload too large (max {MAX_UPLOAD_BYTES // 1024 // 1024} MB)"
-                    )
+                    ),
                 },
                 status_code=413,
             )
@@ -428,22 +450,24 @@ async def process(request: Request, file: UploadFile = File(...)) -> JSONRespons
         if proc.returncode != 0:
             logger.error("ffmpeg failed: " + proc.stderr.decode(errors="replace"))
             return JSONResponse(
-                {"error": "Audio conversion failed (ffmpeg error)"},
+                {"ok": False, "error": "Audio conversion failed (ffmpeg error)"},
                 status_code=422,
             )
 
         fd3, tmp_out = tempfile.mkstemp(suffix=".wav")
         os.close(fd3)
-        result = run_once(tmp_wav, out_wav=tmp_out)
+        result = run_once(tmp_wav, out_wav=tmp_out, tenant=tenant_cfg)
 
         audio_b64 = base64.b64encode(Path(tmp_out).read_bytes()).decode()
 
         return JSONResponse(
             {
+                "ok": True,
                 "transcript": result.transcript,
                 "reply": result.reply,
                 "language": result.language,
                 "audio_b64": audio_b64,
+                "tenant_id": result.tenant_id,
                 "timings": {
                     "stt_ms": result.stt_ms,
                     "llm_ms": result.llm_ms,
@@ -454,15 +478,18 @@ async def process(request: Request, file: UploadFile = File(...)) -> JSONRespons
             }
         )
 
+    except TenantLimitExceeded as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=429)
+
     except RuntimeError as exc:
         msg = str(exc)
         logger.error(f"/process RuntimeError: {msg}")
-        return JSONResponse({"error": msg}, status_code=502)
+        return JSONResponse({"ok": False, "error": msg}, status_code=502)
 
     except Exception:  # noqa: BLE001
         logger.error("/process unhandled:\n" + traceback.format_exc())
         return JSONResponse(
-            {"error": "Internal server error — check server logs"},
+            {"ok": False, "error": "Internal server error — check server logs"},
             status_code=500,
         )
 
@@ -496,7 +523,7 @@ def _float32_to_wav_bytes(audio: np.ndarray, sample_rate: int) -> bytes:
 
 
 @app.websocket("/ws/stream")
-async def ws_stream(websocket: WebSocket) -> None:
+async def ws_stream(websocket: WebSocket, tenant: str | None = None) -> None:
     """Real-time streaming voice turn over WebSocket.
 
     Protocol (all messages are JSON text frames unless noted):
@@ -535,6 +562,15 @@ async def ws_stream(websocket: WebSocket) -> None:
                       and sends a ``barge_in`` event when speech is detected.
     """
     await websocket.accept()
+
+    # Resolve tenant
+    try:
+        tenant_cfg = get_tenant(tenant)
+    except TenantNotFound as exc:
+        await websocket.send_text(json.dumps({"type": "error", "message": str(exc)}))
+        await websocket.close()
+        return
+
     await websocket.send_text(
         json.dumps(
             {
@@ -598,7 +634,8 @@ async def ws_stream(websocket: WebSocket) -> None:
             )
 
             # Phase 3: LLM
-            _, biz = await asyncio.get_event_loop().run_in_executor(None, load_models)
+            _, _default_biz = await asyncio.get_event_loop().run_in_executor(None, load_models)
+            biz = tenant_cfg.business if tenant_cfg is not None else _default_biz
             t0 = time.perf_counter()
             reply = await asyncio.get_event_loop().run_in_executor(
                 None, ask_llm, transcript, biz, lang
@@ -695,10 +732,23 @@ async def ws_stream(websocket: WebSocket) -> None:
                 llm_ms=llm_ms,
                 tts_ms=tts_ms,
                 total_ms=total_ms,
+                tenant_id=tenant_cfg.id if tenant_cfg else None,
                 source="browser",
                 outcome="ok" if not barge_in_detected else "barge_in",
             )
             await asyncio.get_event_loop().run_in_executor(None, persist, result)
+
+            # Update tenant usage
+            if tenant_cfg is not None:
+                from core_loop import DB_PATH as _db_path
+                from tenant import record_usage as _record_usage
+                await asyncio.get_event_loop().run_in_executor(
+                    None,
+                    lambda: _record_usage(
+                        tenant_cfg.id, _db_path,
+                        stt_ms=stt_ms, llm_ms=llm_ms, tts_ms=tts_ms,
+                    ),
+                )
 
         finally:
             Path(tmp_wav).unlink(missing_ok=True)

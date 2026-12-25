@@ -4,22 +4,22 @@ Pipeline
 --------
 WAV file → faster-whisper (CPU int8, base multilingual, language=None)
          → Groq openai/gpt-oss-20b (reasoning_effort=low)
-         → business.json prompt injection (no RAG)
+         → business.json (single-tenant) OR tenant config (multi-tenant)
          → Piper TTS (EN / HI / MR voices, lazy-loaded, thread-safe lock)
          → reply.wav + SQLite row in calls.db
 
-Streaming TTS (Goal 3)
-----------------------
-When ``streaming-vits`` is installed *and* ``espeak-ng`` is on PATH (or
-``piper-phonemize`` is installed), ``speak()`` returns audio chunks via a
-generator for ~100–150 ms time-to-first-audio instead of ~300 ms blocking.
+Multi-tenant
+------------
+Pass a ``TenantConfig`` to ``run_once()`` to use tenant-specific business
+knowledge, voice map, and guardrails.  Omit it (or pass ``None``) to use
+the legacy ``business.json`` single-tenant path unchanged.
 
-Enable:
-    sudo apt install espeak-ng   # one-time system install
-    # streaming-vits is already in requirements.txt
-
-If the library is unavailable, speak() falls back to PiperVoice.synthesize_wav
-transparently.  No code change required.
+Streaming TTS
+-------------
+When ``streaming-vits`` is installed *and* ``espeak-ng`` is on PATH, ``speak()``
+returns audio chunks for ~100–150 ms time-to-first-audio instead of ~300 ms.
+Falls back transparently to ``PiperVoice.synthesize_wav`` if unavailable.
+Enable: ``sudo apt install espeak-ng``
 
 Feature Flags (in .env)
 -----------------------
@@ -33,6 +33,7 @@ BARGE_IN=1                 Silero VAD stops playback when caller speaks
 Usage (CLI)
 -----------
     python core_loop.py mic_test.wav
+    python core_loop.py mic_test.wav example        # tenant id
 """
 
 from __future__ import annotations
@@ -153,6 +154,7 @@ class TurnResult(BaseModel):
     tts_ms: int
     total_ms: int
     # Optional fields
+    tenant_id: str | None = None
     source: str = "browser"
     call_id: str | None = None
     intent: str | None = None
@@ -241,12 +243,13 @@ def models_status() -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Database (Goal 1 — WAL + busy_timeout + migrate_schema)
+# Database (WAL + busy_timeout + migrate_schema + tenant_usage)
 # ---------------------------------------------------------------------------
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS calls (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     timestamp   TEXT    NOT NULL,
+    tenant_id   TEXT,
     source      TEXT    NOT NULL DEFAULT 'browser',
     call_id     TEXT,
     transcript  TEXT,
@@ -261,15 +264,30 @@ CREATE TABLE IF NOT EXISTS calls (
 )
 """
 
-# All columns that must exist; value is the ALTER TABLE fragment to add them.
+_SCHEMA_TENANT_USAGE = """
+CREATE TABLE IF NOT EXISTS tenant_usage (
+    tenant_id       TEXT    NOT NULL,
+    date            TEXT    NOT NULL,
+    call_count      INTEGER NOT NULL DEFAULT 0,
+    stt_ms_total    INTEGER NOT NULL DEFAULT 0,
+    llm_ms_total    INTEGER NOT NULL DEFAULT 0,
+    tts_ms_total    INTEGER NOT NULL DEFAULT 0,
+    llm_tokens_in   INTEGER NOT NULL DEFAULT 0,
+    llm_tokens_out  INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (tenant_id, date)
+)
+"""
+
+# All columns that must exist in `calls`; value is the ALTER TABLE fragment.
 _REQUIRED_COLUMNS: dict[str, str] = {
-    "stt_ms":   "ALTER TABLE calls ADD COLUMN stt_ms INTEGER",
-    "llm_ms":   "ALTER TABLE calls ADD COLUMN llm_ms INTEGER",
-    "tts_ms":   "ALTER TABLE calls ADD COLUMN tts_ms INTEGER",
-    "total_ms": "ALTER TABLE calls ADD COLUMN total_ms INTEGER",
-    "source":   "ALTER TABLE calls ADD COLUMN source TEXT NOT NULL DEFAULT 'browser'",
-    "call_id":  "ALTER TABLE calls ADD COLUMN call_id TEXT",
-    "intent":   "ALTER TABLE calls ADD COLUMN intent TEXT",
+    "tenant_id": "ALTER TABLE calls ADD COLUMN tenant_id TEXT",
+    "stt_ms":    "ALTER TABLE calls ADD COLUMN stt_ms INTEGER",
+    "llm_ms":    "ALTER TABLE calls ADD COLUMN llm_ms INTEGER",
+    "tts_ms":    "ALTER TABLE calls ADD COLUMN tts_ms INTEGER",
+    "total_ms":  "ALTER TABLE calls ADD COLUMN total_ms INTEGER",
+    "source":    "ALTER TABLE calls ADD COLUMN source TEXT NOT NULL DEFAULT 'browser'",
+    "call_id":   "ALTER TABLE calls ADD COLUMN call_id TEXT",
+    "intent":    "ALTER TABLE calls ADD COLUMN intent TEXT",
 }
 
 
@@ -299,6 +317,7 @@ def init_db() -> None:
     """Create schema if needed, run additive migrations, enable WAL."""
     with _connect() as conn:
         conn.execute(_SCHEMA)
+        conn.execute(_SCHEMA_TENANT_USAGE)
         migrate_schema(conn)
         conn.commit()
 
@@ -319,11 +338,12 @@ def persist(result: TurnResult) -> None:
         with _connect() as conn:
             conn.execute(
                 """INSERT INTO calls
-                   (timestamp, source, call_id, transcript, reply,
+                   (timestamp, tenant_id, source, call_id, transcript, reply,
                     language, intent, outcome, stt_ms, llm_ms, tts_ms, total_ms)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     time.strftime("%Y-%m-%d %H:%M:%S"),
+                    result.tenant_id,
                     result.source,
                     result.call_id,
                     result.transcript,
@@ -379,7 +399,11 @@ def transcribe(wav_path: str) -> tuple[str, str]:
 
 
 def build_system_prompt(biz: dict, lang: str) -> str:
-    """Build the Groq system prompt injecting all business.json facts."""
+    """Build the Groq system prompt injecting all business.json facts.
+
+    *biz* is either the legacy ``business.json`` dict or a tenant's
+    ``business`` sub-dict — both have the same shape.
+    """
     lang_instruction = {
         "hi": (
             "Respond in Hindi (Devanagari script). "
@@ -549,6 +573,7 @@ def run_once(
     source: str = "browser",
     call_id: str | None = None,
     out_wav: str | None = None,
+    tenant=None,  # TenantConfig | None — avoid import cycle; duck-typed
 ) -> TurnResult:
     """Run a full STT → LLM → TTS turn and return a TurnResult.
 
@@ -562,31 +587,121 @@ def run_once(
         Optional Plivo call ID or correlation ID.
     out_wav:
         Output WAV path; if None a temp file is created (cleaned up by caller).
+    tenant:
+        ``TenantConfig`` instance for multi-tenant mode, or ``None`` to use
+        the legacy single-tenant ``business.json`` path.
     """
+    from tenant import TenantLimitExceeded, record_usage
+
     init_db()
     t_total = time.perf_counter()
-    _, biz = load_models()
+
+    # Resolve business dict and tenant-specific settings
+    if tenant is not None:
+        biz = tenant.business
+        tenant_id = tenant.id
+        fallback_msg = tenant.fallback_message
+        # Respect tenant language list; default_language as hint if Whisper
+        # detects something outside the allowed set
+        tenant_langs = set(tenant.languages)
+    else:
+        _, biz = load_models()
+        tenant_id = None
+        fallback_msg = "I am having trouble right now. Please try again."
+        tenant_langs = SUPPORTED_LANGS
+
+    # Always ensure Whisper is loaded (even in multi-tenant mode)
+    load_models()
+
+    # Guardrail: check daily limit before spending any compute
+    if tenant is not None:
+        try:
+            from tenant import check_daily_limit
+            check_daily_limit(tenant, DB_PATH)
+        except TenantLimitExceeded as exc:
+            logger.warning(str(exc))
+            # Synthesise the fallback message and return a limit-exceeded result
+            _out = out_wav
+            if _out is None:
+                fd_out, _out = tempfile.mkstemp(suffix=".wav")
+                os.close(fd_out)
+            try:
+                speak(fallback_msg, tenant.default_language, out_path=_out)
+            except Exception as speak_exc:  # noqa: BLE001
+                logger.warning(f"Limit-exceeded fallback TTS failed: {speak_exc}")
+            result = TurnResult(
+                transcript="",
+                reply=fallback_msg,
+                language=tenant.default_language,
+                audio=_out,
+                stt_ms=0, llm_ms=0, tts_ms=0, total_ms=0,
+                tenant_id=tenant_id,
+                source=source,
+                call_id=call_id,
+                outcome="limit_exceeded",
+                error=str(exc),
+            )
+            persist(result)
+            return result
+
+    outcome = "ok"
+    error_msg: str | None = None
 
     # STT
     t0 = time.perf_counter()
-    transcript, lang = transcribe(wav_path)
+    stt_failed = False
+    try:
+        transcript, lang = transcribe(wav_path)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("STT failed:\n" + traceback.format_exc())
+        transcript = ""
+        lang = tenant.default_language if tenant else FALLBACK_LANG
+        stt_failed = True
+        outcome = "error"
+        error_msg = f"STT failed: {exc}"
+
+    # For multi-tenant, constrain lang to tenant's declared languages
+    if not stt_failed and tenant is not None and lang not in tenant_langs:
+        logger.warning(
+            f"Whisper detected '{lang}' not in tenant languages {tenant.languages}; "
+            f"using default '{tenant.default_language}'"
+        )
+        lang = tenant.default_language
     stt_ms = int((time.perf_counter() - t0) * 1000)
 
     # LLM
     t0 = time.perf_counter()
-    reply = ask_llm(transcript, biz, lang)
+    if stt_failed:
+        reply = fallback_msg
+    else:
+        try:
+            reply = ask_llm(transcript, biz, lang)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("LLM failed:\n" + traceback.format_exc())
+            reply = fallback_msg
+            outcome = "error"
+            error_msg = f"LLM failed: {exc}"
     llm_ms = int((time.perf_counter() - t0) * 1000)
     logger.info(f"LLM | lang={lang} | reply={reply!r}")
 
     # TTS
+    effective_lang = lang if lang in PIPER_VOICES else FALLBACK_LANG
+
     t0 = time.perf_counter()
-    audio_path = speak(reply, lang, out_path=out_wav)
+    try:
+        audio_path = speak(reply, effective_lang, out_path=out_wav)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("TTS failed:\n" + traceback.format_exc())
+        # Return result without audio rather than crashing
+        audio_path = out_wav or ""
+        outcome = "error"
+        error_msg = f"TTS failed: {exc}"
     tts_ms = int((time.perf_counter() - t0) * 1000)
 
     total_ms = int((time.perf_counter() - t_total) * 1000)
     logger.info(
-        f"Timings | stt={stt_ms}ms llm={llm_ms}ms "
-        f"tts={tts_ms}ms total={total_ms}ms"
+        f"Timings | tenant={tenant_id} stt={stt_ms}ms "
+        f"llm={llm_ms}ms tts={tts_ms}ms total={total_ms}ms"
     )
 
     result = TurnResult(
@@ -598,11 +713,24 @@ def run_once(
         llm_ms=llm_ms,
         tts_ms=tts_ms,
         total_ms=total_ms,
+        tenant_id=tenant_id,
         source=source,
         call_id=call_id,
-        outcome="ok",
+        outcome=outcome,
+        error=error_msg,
     )
     persist(result)
+
+    # Update tenant usage stats
+    if tenant is not None:
+        record_usage(
+            tenant_id,
+            DB_PATH,
+            stt_ms=stt_ms,
+            llm_ms=llm_ms,
+            tts_ms=tts_ms,
+        )
+
     return result
 
 
@@ -611,5 +739,10 @@ def run_once(
 # ---------------------------------------------------------------------------
 if __name__ == "__main__":
     wav = sys.argv[1] if len(sys.argv) > 1 else "mic_test.wav"
-    r = run_once(wav, out_wav="reply.wav")
+    tenant_id = sys.argv[2] if len(sys.argv) > 2 else None
+    tenant_cfg = None
+    if tenant_id:
+        from tenant import get_tenant
+        tenant_cfg = get_tenant(tenant_id)
+    r = run_once(wav, out_wav="reply.wav", tenant=tenant_cfg)
     print(json.dumps(r.model_dump(), indent=2))

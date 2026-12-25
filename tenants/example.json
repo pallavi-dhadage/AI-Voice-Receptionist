@@ -1,0 +1,27 @@
+{
+  "id": "example",
+  "name": "Example Business",
+  "default_language": "en",
+  "languages": ["en", "hi", "mr"],
+  "voice_map": {
+    "en": "en_US-lessac-medium",
+    "hi": "hi_IN-pratham-medium",
+    "mr": "mr_IN-google-medium"
+  },
+  "greeting": "Hello, thank you for calling Example Business.",
+  "fallback_message": "I'm having trouble right now. Please call back in a few minutes.",
+  "max_calls_per_day": 200,
+  "retention_days": 30,
+  "business": {
+    "name": "Example Business",
+    "hours": "Monday to Saturday, 9 AM to 6 PM",
+    "address": "1 Example Street, Your City",
+    "services": ["Consultation", "Support", "Training"],
+    "pricing": "Free consultation, packages from $49/month",
+    "faqs": {
+      "parking": "Free parking available on-site",
+      "cancellation": "Cancel anytime with 24 hours notice",
+      "languages": "We support English, Hindi, and Marathi"
+    }
+  }
+}

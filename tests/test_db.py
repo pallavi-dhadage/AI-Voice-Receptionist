@@ -40,12 +40,29 @@ class TestSchema:
         conn = _connect(tmp_db)
         cols = {row[1] for row in conn.execute("PRAGMA table_info(calls)")}
         expected = {
-            "id", "timestamp", "source", "call_id",
+            "id", "timestamp", "tenant_id", "source", "call_id",
             "transcript", "reply", "language",
             "intent", "outcome",
             "stt_ms", "llm_ms", "tts_ms", "total_ms",
         }
         assert expected.issubset(cols), f"Missing columns: {expected - cols}"
+
+    def test_tenant_usage_table_exists(self, tmp_db):
+        conn = _connect(tmp_db)
+        tables = {row[0] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )}
+        assert "tenant_usage" in tables
+
+    def test_tenant_usage_columns(self, tmp_db):
+        conn = _connect(tmp_db)
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(tenant_usage)")}
+        expected = {
+            "tenant_id", "date", "call_count",
+            "stt_ms_total", "llm_ms_total", "tts_ms_total",
+            "llm_tokens_in", "llm_tokens_out",
+        }
+        assert expected.issubset(cols)
 
     def test_wal_mode(self, tmp_db):
         conn = _connect(tmp_db)
